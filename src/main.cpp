@@ -135,6 +135,25 @@ static constexpr uint32_t CONV_DUTY_HIGH = 255; // 100 % - full speed
 // --- Timing ---
 static constexpr uint32_t SOLENOID_PULSE_MS = 1000; // strike duration
 
+// Delay between energising the solenoid and arming the capture engine.
+//
+// WHY: CMD_STRIKE used to call armCapture() in the same instant it drove the
+// solenoid. The capture window then opened during the solenoid's own actuation
+// - the striker travelling towards the board and the valve retracting - so the
+// trigger fired on that mechanical noise, and the "impact" that got recorded
+// was the striker getting ready to strike, not the strike itself. The
+// post-trigger half of the buffer was therefore spent before the board was
+// ever hit.
+//
+// Arming after the mechanism has settled means the first thing the piezo sees
+// is the real impact on the copper-clad board.
+//
+// TUNE THIS: too short and the retraction still triggers; too long and the
+// strike is missed entirely. Each count is 1 ms. The [PIEZO] diagnostic prints
+// the peak seen in each armed window, so watch it while adjusting - a window
+// that closes with "triggered=0" means the delay overshot the impact.
+static constexpr uint32_t STRIKE_ARM_DELAY_MS = 300;
+
 // Watchdog: how long without a decoded SPI frame before outputs are forced OFF.
 //
 // Sized against the CLIENT HEARTBEAT RATE, not chosen arbitrarily. The Jetson
@@ -228,6 +247,8 @@ volatile int postTriggerCount = 0;
 // trips reliably but resting noise does not. The ESP32 ADC is 12-bit, so the
 // full scale is 4095.
 volatile uint16_t piezoPeak = 0;
+volatile uint16_t piezoMin = 0xFFFF;
+volatile uint16_t piezoLast = 0;
 volatile uint32_t piezoSamples = 0;
 
 // --- Read Window State ---
@@ -260,6 +281,11 @@ static constexpr size_t COMMAND_QUEUE_LEN = 8;
 // concurrent writer).
 static bool solenoidOn = false;
 static uint32_t solenoidOffAt = 0;
+
+// Pending delayed-arm for a strike. armAt == 0 means no arm is scheduled.
+// SERVICED FROM loop(), never from the ISR or the SPI task, so a scheduled arm
+// cannot disturb frame turnaround.
+static uint32_t strikeArmAt = 0;
 
 // Conveyor PWM duty currently applied (0 = stopped). Replaces the old on/off
 // boolean; a non-zero value means the belt is running.
@@ -320,12 +346,21 @@ void IRAM_ATTR onTimer()
     uint16_t val = analogRead(PIEZO_PIN);
     circularBuffer[head] = val;
 
-    // Peak tracking for threshold calibration. Kept to a compare-and-store so
-    // the ISR stays short; the printing happens in loop().
+    // Signal statistics for threshold calibration. Kept to compares and
+    // stores so the ISR stays short; the printing happens in loop().
+    //
+    // min/peak/last together distinguish a LIVE signal from a frozen DC level:
+    // a bare peak cannot tell those apart, because a constant input raises the
+    // peak once and then leaves it there forever.
     if (val > piezoPeak)
     {
       piezoPeak = val;
     }
+    if (val < piezoMin)
+    {
+      piezoMin = val;
+    }
+    piezoLast = val;
     piezoSamples++;
 
     if (!isTriggered)
@@ -363,6 +398,8 @@ static void armCapture()
   postTriggerCount = 0;
   // Start a fresh calibration window.
   piezoPeak = 0;
+  piezoMin = 0xFFFF;
+  piezoLast = 0;
   piezoSamples = 0;
   portEXIT_CRITICAL(&stateMux);
 }
@@ -477,6 +514,8 @@ static void enforceLinkFailSafe(uint32_t now)
   }
 
   // Capture is disarmed too, so a stray impact cannot re-arm a dead link.
+  // Any pending delayed arm is cancelled for the same reason.
+  strikeArmAt = 0;
   disarmCapture();
 
   if (solenoidOn)
@@ -495,6 +534,15 @@ static void serviceTimedOutputs(uint32_t now)
   {
     setSolenoid(false);
     Serial.println("[ACT] Solenoid auto-OFF.");
+  }
+
+  // Delayed arm for a strike. Runs here, on the main loop, so the SPI task is
+  // never blocked by it.
+  if (strikeArmAt != 0 && (int32_t)(now - strikeArmAt) >= 0)
+  {
+    strikeArmAt = 0;
+    armCapture();
+    Serial.println("[ACT] Capture armed (after strike settling delay).");
   }
 }
 
@@ -605,14 +653,22 @@ static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now)
   case CMD_STRIKE:
     // Fire the solenoid, latch it, and let serviceTimedOutputs() release it.
     // Deliberately non-blocking so SPI frames keep being serviced.
+    //
+    // The capture is NOT armed here. It is scheduled for
+    // STRIKE_ARM_DELAY_MS later, so the window opens after the mechanism has
+    // settled rather than during its own actuation - see the constant for why.
     setSolenoid(true);
-    armCapture();
+    strikeArmAt = now + STRIKE_ARM_DELAY_MS;
+    // Disarm now so nothing captured during the actuation can linger.
+    disarmCapture();
     solenoidOffAt = now + SOLENOID_PULSE_MS;
-    Serial.println("[CMD] STRIKE - solenoid ON, capture armed.");
+    Serial.printf("[CMD] STRIKE - solenoid ON, capture arms in %lu ms.\n",
+                  (unsigned long)STRIKE_ARM_DELAY_MS);
     break;
 
   case CMD_STOP:
     setSolenoid(false);
+    strikeArmAt = 0; // cancel any pending delayed arm
     disarmCapture();
     Serial.println("[CMD] STOP - solenoid OFF, capture disarmed.");
     break;
@@ -849,16 +905,22 @@ void loop()
   const bool armedNow = isArmed;
   const bool triggeredNow = isTriggered;
   const uint16_t peakNow = piezoPeak;
+  const uint16_t minNow = piezoMin;
+  const uint16_t lastNow = piezoLast;
   const uint32_t samplesNow = piezoSamples;
   portEXIT_CRITICAL(&stateMux);
+
+  // min==0xFFFF means no sample has been taken yet.
+  const uint16_t minValid = (minNow == 0xFFFF) ? 0 : minNow;
 
   if (!armedNow)
   {
     // Window finished (triggered to completion, or disarmed/cleared).
     if (!reported && samplesNow > 0)
     {
-      Serial.printf("[PIEZO] window closed: peak=%u samples=%lu triggered=%d thresh=%d\n",
-                    peakNow, (unsigned long)samplesNow, (int)triggeredNow,
+      Serial.printf("[PIEZO] window closed: min=%u peak=%u span=%u last=%u samples=%lu triggered=%d thresh=%d\n",
+                    minValid, peakNow, (unsigned)(peakNow - minValid), lastNow,
+                    (unsigned long)samplesNow, (int)triggeredNow,
                     TRIGGER_THRESHOLD);
       reported = true;
     }
@@ -869,8 +931,12 @@ void loop()
     if (now - lastPiezoReport >= 1000)
     {
       lastPiezoReport = now;
-      Serial.printf("[PIEZO] armed, no trigger yet: peak=%u samples=%lu thresh=%d\n",
-                    peakNow, (unsigned long)samplesNow, TRIGGER_THRESHOLD);
+      // span is the peak-to-peak swing: near 0 means a frozen DC level (module
+      // not powered / wrong pin / digital output sitting still), while a live
+      // vibration signal shows a non-trivial span that keeps changing.
+      Serial.printf("[PIEZO] armed: min=%u peak=%u span=%u last=%u samples=%lu thresh=%d\n",
+                    minValid, peakNow, (unsigned)(peakNow - minValid), lastNow,
+                    (unsigned long)samplesNow, TRIGGER_THRESHOLD);
     }
   }
 }
