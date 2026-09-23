@@ -217,6 +217,19 @@ volatile bool dataReady = false;
 volatile int head = 0;
 volatile int postTriggerCount = 0;
 
+// --- Piezo threshold calibration (diagnostic) --------------------------------
+// Written by the capture ISR while armed, read and reset by loop(). Not used by
+// any control path - purely so TRIGGER_THRESHOLD can be set from measurement
+// instead of guesswork.
+//
+// HOW TO USE: run a STRIKE (or CMD_ARM and tap the sensor), then read the
+// "[PIEZO]" line. peak is the largest ADC value seen during that armed window.
+// Set TRIGGER_THRESHOLD to roughly half the working peak, so a normal impact
+// trips reliably but resting noise does not. The ESP32 ADC is 12-bit, so the
+// full scale is 4095.
+volatile uint16_t piezoPeak = 0;
+volatile uint32_t piezoSamples = 0;
+
 // --- Read Window State ---
 // OWNERSHIP: SPI task only. The offset walks the capture buffer as frames are
 // streamed out, so it must live where the responses are built.
@@ -307,6 +320,14 @@ void IRAM_ATTR onTimer()
     uint16_t val = analogRead(PIEZO_PIN);
     circularBuffer[head] = val;
 
+    // Peak tracking for threshold calibration. Kept to a compare-and-store so
+    // the ISR stays short; the printing happens in loop().
+    if (val > piezoPeak)
+    {
+      piezoPeak = val;
+    }
+    piezoSamples++;
+
     if (!isTriggered)
     {
       if (val > TRIGGER_THRESHOLD)
@@ -340,6 +361,9 @@ static void armCapture()
   isTriggered = false;
   dataReady = false;
   postTriggerCount = 0;
+  // Start a fresh calibration window.
+  piezoPeak = 0;
+  piezoSamples = 0;
   portEXIT_CRITICAL(&stateMux);
 }
 
@@ -813,4 +837,40 @@ void loop()
   // --- 2. Service timed outputs and the link fail-safe. ---
   serviceTimedOutputs(now);
   enforceLinkFailSafe(now);
+
+  // --- 3. Piezo calibration report (diagnostic) ---------------------------
+  // Prints when a capture completes, and also periodically while a capture is
+  // armed but has not triggered - the latter is the case that matters when
+  // RECORD times out, because it shows how close the signal came.
+  static bool reported = false;
+  static uint32_t lastPiezoReport = 0;
+
+  portENTER_CRITICAL(&stateMux);
+  const bool armedNow = isArmed;
+  const bool triggeredNow = isTriggered;
+  const uint16_t peakNow = piezoPeak;
+  const uint32_t samplesNow = piezoSamples;
+  portEXIT_CRITICAL(&stateMux);
+
+  if (!armedNow)
+  {
+    // Window finished (triggered to completion, or disarmed/cleared).
+    if (!reported && samplesNow > 0)
+    {
+      Serial.printf("[PIEZO] window closed: peak=%u samples=%lu triggered=%d thresh=%d\n",
+                    peakNow, (unsigned long)samplesNow, (int)triggeredNow,
+                    TRIGGER_THRESHOLD);
+      reported = true;
+    }
+  }
+  else
+  {
+    reported = false;
+    if (now - lastPiezoReport >= 1000)
+    {
+      lastPiezoReport = now;
+      Serial.printf("[PIEZO] armed, no trigger yet: peak=%u samples=%lu thresh=%d\n",
+                    peakNow, (unsigned long)samplesNow, TRIGGER_THRESHOLD);
+    }
+  }
 }
