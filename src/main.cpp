@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <ESP32SPISlave.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 
 // ============================================================================
 //  Transducer Controller - ESP32 SPI SLAVE
@@ -122,9 +124,8 @@ static constexpr uint8_t SPI_BUS_MODE = SPI_MODE0;
 // NOTE: BUFFER_SIZE is named VIBRATION_SAMPLES here to avoid clashing with the
 // SPI frame size concept; it is the number of ADC samples per strike.
 static constexpr size_t VIBRATION_SAMPLES = 1024;
-static constexpr int SAMPLE_RATE = 5000;         // 5 kHz
-static constexpr int POST_TRIGGER_SAMPLES = 512; // samples captured after impact
-static constexpr int TRIGGER_THRESHOLD = 150;    // piezo resting-noise threshold
+static constexpr int SAMPLE_RATE = 5000;      // 5 kHz
+static constexpr int TRIGGER_THRESHOLD = 150; // piezo resting-noise threshold
 
 // --- Conveyor PWM (LEDC) ---
 // The D4184 module takes a PWM signal on its PWM pin and switches the motor.
@@ -147,36 +148,31 @@ static constexpr uint32_t CONV_DUTY_MED = 179;  //  70 % - medium
 static constexpr uint32_t CONV_DUTY_HIGH = 255; // 100 % - full speed
 
 // --- Timing ---
-// Total time the solenoid stays energised. The reference implementation
-// (vibration_sensor) holds it for 2000 ms: 1000 ms before arming, 1000 ms
-// after. See STRIKE_ARM_DELAY_MS.
+// Total time the solenoid stays energised. Independent of when the capture
+// window opens (see CAPTURE_START_MS): the solenoid holds for this long
+// whatever the capture is doing.
 static constexpr uint32_t SOLENOID_PULSE_MS = 2000; // strike duration
 
-// Delay between energising the solenoid and arming the capture engine.
+// THE STRIKE HAPPENS WHEN THE SOLENOID IS RELEASED, NOT WHEN IT IS ENERGISED.
 //
-// COPIED FROM THE WORKING REFERENCE. vibration_sensor/src/main.cpp does this on
-// a strike:
+// The mechanism winds up while the solenoid is held ON and strikes on the
+// falling edge, at t = SOLENOID_PULSE_MS. Recording from t = 0 therefore
+// captures the wind-up and misses the impact entirely - which is exactly what
+// the flat "one spike at the trigger" traces were.
 //
-//     digitalWrite(SOLENOID_PIN, HIGH);   // t = 0     solenoid energised
-//     delay(1000);                        // t = 1000  <-- arm here
-//     isArmed = true; isTriggered = false; dataReady = false; ...
-//     delay(1000);                        // t = 2000  still armed, still on
-//     digitalWrite(SOLENOID_PIN, LOW);    // t = 2000  release
+// So the window is anchored to the RELEASE: it opens CAPTURE_LEAD_MS before the
+// solenoid drops and runs for a full 1024 samples (204.8 ms), leaving the
+// impact early in the buffer with the whole ring-out after it.
 //
-// The sensor is NOT armed at first contact. It is armed once the mechanism has
-// been energised for a full second, and stays armed for a second after that
-// while the solenoid is still held on. That means the vibration of interest
-// happens during the HOLD, not at the moment the valve opens.
+// Recording is UNCONDITIONAL - no threshold decides whether a capture exists -
+// so a quiet strike still produces data, and the position of the peak tells you
+// how to tune CAPTURE_LEAD_MS:
 //
-// An earlier attempt used 300 ms here, which armed the capture while the
-// striker was still travelling - so the trigger fired on the approach and the
-// recorded "strike" preceded the real impact. This value now matches the
-// reference, which is known to produce usable captures.
-//
-// Keep SOLENOID_PULSE_MS at least STRIKE_ARM_DELAY_MS + the capture time
-// (512 post-trigger samples at 5 kHz = ~102 ms), or the solenoid releases
-// before the buffer has filled.
-static constexpr uint32_t STRIKE_ARM_DELAY_MS = 1000;
+//     peak early in the buffer  -> the window opened too LATE
+//     peak late in the buffer   -> it opened too EARLY
+//     flat everywhere           -> the sensor is producing no signal
+static constexpr uint32_t CAPTURE_LEAD_MS = 40; // buffer time before the strike
+static constexpr uint32_t CAPTURE_START_MS = SOLENOID_PULSE_MS - CAPTURE_LEAD_MS;
 
 // Watchdog: how long without a decoded SPI frame before outputs are forced OFF.
 //
@@ -223,6 +219,14 @@ enum : uint8_t
   CMD_CONV_SLOW = 0x0A, //  40 %
   CMD_CONV_MED = 0x0B,  //  70 %
   CMD_CONV_HIGH = 0x0C, // 100 %
+  // ---- OTA over SPI -------------------------------------------------------
+  // The image is streamed in 28-byte frames (the same payload size the capture
+  // read uses). There is no separate "commit" step: CMD_OTA_END calls
+  // Update.end(true), which sets the boot partition and reboots.
+  CMD_OTA_BEGIN = 0x10,  // DATA[0..3] = image size, little endian
+  CMD_OTA_DATA = 0x11,   // ARG = byte count (<= 28), DATA[0..] = bytes
+  CMD_OTA_END = 0x12,    // finish, verify, switch boot partition, reboot
+  CMD_OTA_STATUS = 0x13, // DATA[0]=state DATA[1]=err DATA[2..5]=written
 };
 
 // --- Status Bits ---
@@ -254,11 +258,12 @@ static uint8_t spi_rx_buf[SPI_FRAME_SIZE];
 static uint16_t circularBuffer[VIBRATION_SAMPLES];
 static portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 
-volatile bool isArmed = false;
-volatile bool isTriggered = false;
+volatile bool isArmed = false;     // window open; reported as STATUS.ARMED
+volatile bool isTriggered = false; // impact seen in the window; reporting only
 volatile bool dataReady = false;
+volatile bool capturing = false; // ISR is filling the ring right now
 volatile int head = 0;
-volatile int postTriggerCount = 0;
+volatile int capturedSamples = 0; // samples written into this window
 
 // --- Piezo threshold calibration (diagnostic) --------------------------------
 // Written by the capture ISR while armed, read and reset by loop(). Not used by
@@ -275,11 +280,16 @@ volatile uint16_t piezoMin = 0xFFFF;
 volatile uint16_t piezoLast = 0;
 volatile uint32_t piezoSamples = 0;
 
-// --- Read Window State ---
-// OWNERSHIP: SPI task only. The offset walks the capture buffer as frames are
-// streamed out, so it must live where the responses are built.
-static bool readWindowOpen = false;
-static size_t readWindowOffset = 0;
+// --- OTA state ---
+// OWNERSHIP: main loop for the writes, SPI task for CMD_OTA_STATUS replies.
+// Only the small status fields cross between them, and all of them are words
+// the SPI task can read torn-but-harmless.
+static bool otaActive = false;   // Update.begin() succeeded, writes accepted
+static bool otaFinished = false; // image written, waiting to reboot
+static uint32_t otaExpected = 0;
+static volatile uint32_t otaWritten = 0;
+static volatile uint8_t otaError = 0; // 0 = none, see CMD_OTA_STATUS
+static uint32_t otaRebootAt = 0;
 
 // Last command executed, used to build the matching response frame.
 // OWNERSHIP: SPI task only.
@@ -296,6 +306,10 @@ struct CommandRequest
   uint8_t cmd;
   uint8_t arg;
   uint32_t rxMs; // when the frame arrived, for link-watchdog purposes
+  // Payload copy. spi_rx_buf is owned by the SPI task and cleared before the
+  // next re-arm, so anything the main loop needs must be copied here. OTA data
+  // frames are the only commands that use it.
+  uint8_t data[SPI_FRAME_SIZE - 2];
 };
 static QueueHandle_t commandQueue = nullptr;
 static constexpr size_t COMMAND_QUEUE_LEN = 8;
@@ -309,7 +323,7 @@ static uint32_t solenoidOffAt = 0;
 // Pending delayed-arm for a strike. armAt == 0 means no arm is scheduled.
 // SERVICED FROM loop(), never from the ISR or the SPI task, so a scheduled arm
 // cannot disturb frame turnaround.
-static uint32_t strikeArmAt = 0;
+static uint32_t captureStartAt = 0;
 
 // Conveyor PWM duty currently applied (0 = stopped). Replaces the old on/off
 // boolean; a non-zero value means the belt is running.
@@ -365,17 +379,15 @@ void IRAM_ATTR onTimer()
 {
   portENTER_CRITICAL_ISR(&stateMux);
 
-  if (isArmed && !dataReady)
+  if (capturing)
   {
     uint16_t val = analogRead(PIEZO_PIN);
     circularBuffer[head] = val;
+    head = (head + 1) % VIBRATION_SAMPLES;
+    capturedSamples++;
 
-    // Signal statistics for threshold calibration. Kept to compares and
-    // stores so the ISR stays short; the printing happens in loop().
-    //
-    // min/peak/last together distinguish a LIVE signal from a frozen DC level:
-    // a bare peak cannot tell those apart, because a constant input raises the
-    // peak once and then leaves it there forever.
+    // Signal statistics for the "[PIEZO]" line. Diagnostic only - nothing in
+    // the capture path depends on them any more.
     if (val > piezoPeak)
     {
       piezoPeak = val;
@@ -387,25 +399,20 @@ void IRAM_ATTR onTimer()
     piezoLast = val;
     piezoSamples++;
 
-    if (!isTriggered)
+    // TRIGGERED is now REPORTING ONLY: the first sample over the threshold in
+    // this window. It no longer decides whether a capture exists.
+    if (!isTriggered && val > TRIGGER_THRESHOLD)
     {
-      if (val > TRIGGER_THRESHOLD)
-      {
-        isTriggered = true;
-        postTriggerCount = 0;
-      }
-      head = (head + 1) % VIBRATION_SAMPLES;
+      isTriggered = true;
     }
-    else
-    {
-      head = (head + 1) % VIBRATION_SAMPLES;
-      postTriggerCount++;
 
-      if (postTriggerCount >= POST_TRIGGER_SAMPLES)
-      {
-        isArmed = false;
-        dataReady = true;
-      }
+    if (capturedSamples >= VIBRATION_SAMPLES)
+    {
+      // Window complete. `head` has wrapped back to 0, so the ring is in
+      // chronological order and captureByteAt() serves it linearly.
+      capturing = false;
+      isArmed = false;
+      dataReady = true;
     }
   }
 
@@ -433,10 +440,11 @@ void IRAM_ATTR onTimer()
 // without copying the whole 2 KB buffer: logical byte `i` maps to physical byte
 // `(head_bytes + i) % TOTAL` where head_bytes = head * sizeof(uint16_t).
 //
-// NOTE ON HEAD: at the moment a capture completes, `head` has already advanced
-// POST_TRIGGER_SAMPLES past the trigger, and the ring holds the 1024 samples
-// ending there. `head` is not moved again while dataReady is set (the ISR only
-// writes while isArmed), so the rotation is stable for the whole read.
+// NOTE ON HEAD: a capture writes exactly VIBRATION_SAMPLES samples starting at
+// head = 0, so when it completes `head` has wrapped back to 0 and the ring is
+// already in chronological order - logical byte i is physical byte i. head is
+// not moved again while dataReady is set (the ISR only writes while capturing),
+// so the mapping is stable for the whole read.
 static size_t captureTotalBytes()
 {
   return VIBRATION_SAMPLES * sizeof(uint16_t);
@@ -458,15 +466,19 @@ static uint8_t captureByteAt(size_t logical)
   return bytes[(startByte + logical) % total];
 }
 
-// Arm the capture engine, disarming any previous run.
-static void armCapture()
+// Start a capture window NOW, discarding any previous one.
+//
+// Time-based, not trigger-based: the ring fills with VIBRATION_SAMPLES samples
+// and DATA_READY rises when it is full, regardless of what the sensor did.
+static void startCapture()
 {
   portENTER_CRITICAL(&stateMux);
+  head = 0;
+  capturedSamples = 0;
   isArmed = true;
+  capturing = true;
   isTriggered = false;
   dataReady = false;
-  postTriggerCount = 0;
-  // Start a fresh calibration window.
   piezoPeak = 0;
   piezoMin = 0xFFFF;
   piezoLast = 0;
@@ -476,33 +488,22 @@ static void armCapture()
 
 // Disarm capture AND discard any completed buffer.
 //
-// This used to leave dataReady alone ("does not discard an already-captured
-// buffer"), which was safe when arming happened in the same instant as the
-// strike. It is NOT safe now that arming is delayed by STRIKE_ARM_DELAY_MS:
-//
-//   strike 1 fires -> capture completes -> dataReady = true, never cleared
-//   strike 2 fires -> disarmCapture() leaves dataReady TRUE
-//   ... 1000 ms pass before the delayed armCapture() clears it ...
-//   host sends RECORD in that gap -> buildResponse() sees dataReady still set
-//   and serves the PREVIOUS strike's buffer.
-//
-// That is exactly the "it sends previous data instead of the latest" symptom.
-// Clearing dataReady here means a strike invalidates the old capture at once,
-// so a RECORD arriving before the new capture lands reports "no data" rather
-// than quietly returning the wrong waveform.
+// A strike calls this before scheduling its window, so the previous capture is
+// invalidated immediately. A RECORD arriving before the new window fills then
+// reports "no data" rather than quietly returning the PREVIOUS strike's
+// waveform.
 static void disarmCapture()
 {
   portENTER_CRITICAL(&stateMux);
   isArmed = false;
+  capturing = false;
   dataReady = false;
   isTriggered = false;
-  postTriggerCount = 0;
+  capturedSamples = 0;
   portEXIT_CRITICAL(&stateMux);
 
   // Drop any half-read window too, so a subsequent CMD_READ_DATA cannot stream
   // bytes from the capture we just invalidated.
-  readWindowOpen = false;
-  readWindowOffset = 0;
 }
 
 // Discard a captured buffer and close any open read window.
@@ -512,10 +513,9 @@ static void clearCapture()
   dataReady = false;
   isTriggered = false;
   isArmed = false;
+  capturing = false;
+  capturedSamples = 0;
   portEXIT_CRITICAL(&stateMux);
-
-  readWindowOpen = false;
-  readWindowOffset = 0;
 }
 
 // ============================================================================
@@ -608,7 +608,7 @@ static void enforceLinkFailSafe(uint32_t now)
 
   // Capture is disarmed too, so a stray impact cannot re-arm a dead link.
   // Any pending delayed arm is cancelled for the same reason.
-  strikeArmAt = 0;
+  captureStartAt = 0;
   disarmCapture();
 
   if (solenoidOn)
@@ -629,13 +629,13 @@ static void serviceTimedOutputs(uint32_t now)
     Serial.println("[ACT] Solenoid auto-OFF.");
   }
 
-  // Delayed arm for a strike. Runs here, on the main loop, so the SPI task is
-  // never blocked by it.
-  if (strikeArmAt != 0 && (int32_t)(now - strikeArmAt) >= 0)
+  // Scheduled capture window for a strike. Runs here, on the main loop, so the
+  // SPI task is never blocked by it.
+  if (captureStartAt != 0 && (int32_t)(now - captureStartAt) >= 0)
   {
-    strikeArmAt = 0;
-    armCapture();
-    Serial.println("[ACT] Capture armed (after strike settling delay).");
+    captureStartAt = 0;
+    startCapture();
+    Serial.println("[ACT] Capture window started (time-based, unconditional).");
   }
 }
 
@@ -663,51 +663,12 @@ static uint8_t buildStatusByte()
     status |= ST_SOLENOID;
   if (convDuty != 0)
     status |= ST_CONV_MOTOR;
-  if (readWindowOpen)
-    status |= ST_BUSY;
   if (!getLinkLost())
     status |= ST_LINK_OK;
 
   return status;
 }
 
-// Number of bytes still available in the open read window.
-static size_t readWindowRemaining()
-{
-  if (!readWindowOpen)
-  {
-    return 0;
-  }
-  const size_t total = VIBRATION_SAMPLES * sizeof(uint16_t);
-  if (readWindowOffset >= total)
-  {
-    return 0;
-  }
-  return total - readWindowOffset;
-}
-
-// Fill the response frame from the CURRENT read-window offset.
-//
-// IMPORTANT: this function no longer advances readWindowOffset.
-//
-// It used to, and that silently corrupted every capture. It is called from
-// spiTaskFn() each time a reply is pre-loaded, but a pre-loaded reply is not
-// guaranteed to reach the master:
-//
-//   * queue() can fail (only one transaction may be armed at a time), in which
-//     case the staged reply is dropped - yet the cursor had already moved, so
-//     those bytes were skipped permanently.
-//   * the master may clock the armed frame with CMD_NOP (the 10 Hz heartbeat),
-//     so a 28-byte data payload is handed out for a frame that asked for
-//     nothing, and the cursor moves anyway.
-//
-// The result was an irregular cursor advance: tracing one pass showed deltas of
-// 28, 28, 56, 28, 56, 56 ... so a 2048-byte buffer was exhausted in ~54 frames
-// and the host received only ~1500 bytes. The host reported
-// "short capture: 1428 bytes, expected 2048".
-//
-// Advancing is now the caller's job, and happens only after a successful queue
-// (see spiTaskFn), so a staged-but-discarded reply costs nothing.
 static void buildResponse(uint8_t cmd, uint8_t arg)
 {
   memset(spi_tx_buf, 0, SPI_FRAME_SIZE);
@@ -758,21 +719,22 @@ static void buildResponse(uint8_t cmd, uint8_t arg)
     }
   }
 
+  else if (cmd == CMD_OTA_STATUS)
+  {
+    // 0 = idle, 1 = receiving, 2 = written and waiting to reboot.
+    spi_tx_buf[4] = otaFinished ? 2 : (otaActive ? 1 : 0);
+    spi_tx_buf[5] = otaError;
+    spi_tx_buf[6] = (uint8_t)(otaWritten & 0xFF);
+    spi_tx_buf[7] = (uint8_t)((otaWritten >> 8) & 0xFF);
+    spi_tx_buf[8] = (uint8_t)((otaWritten >> 16) & 0xFF);
+    spi_tx_buf[9] = (uint8_t)((otaWritten >> 24) & 0xFF);
+  }
+
   spi_tx_buf[0] = buildStatusByte();
   spi_tx_buf[1] = cmd; // TAG: echo the command byte
-
-  // LEN is only overwritten for non-data replies. For CMD_READ_DATA the branch
-  // above already set it, and recomputing from the (now unused) window state
-  // would zero it out and break the host's progress reporting.
-  if (!(cmd == CMD_READ_DATA && ready))
-  {
-    const size_t remaining = readWindowRemaining();
-    spi_tx_buf[2] = (uint8_t)(remaining & 0xFF);
-    spi_tx_buf[3] = (uint8_t)((remaining >> 8) & 0xFF);
-  }
 }
 
-static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now)
+static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now, uint8_t *payload)
 {
   switch (cmd)
   {
@@ -780,30 +742,30 @@ static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now)
     // Fire the solenoid, latch it, and let serviceTimedOutputs() release it.
     // Deliberately non-blocking so SPI frames keep being serviced.
     //
-    // The capture is NOT armed here. It is scheduled for
-    // STRIKE_ARM_DELAY_MS later, so the window opens after the mechanism has
-    // settled rather than during its own actuation - see the constant for why.
+    // The capture window is SCHEDULED, not armed on a threshold: it opens
+    // CAPTURE_START_MS from now and records unconditionally for
+    // VIBRATION_SAMPLES samples. See that constant for why the old
+    // trigger-based window kept producing captures of silence.
     setSolenoid(true);
-    strikeArmAt = now + STRIKE_ARM_DELAY_MS;
-    // Invalidate the previous capture immediately. disarmCapture() now clears
-    // dataReady as well as isArmed, so a RECORD arriving during the arming
-    // delay cannot be served the PREVIOUS strike's buffer.
+    // Invalidate the previous capture first, so a RECORD arriving during the
+    // delay cannot be served the previous strike's buffer.
     disarmCapture();
+    captureStartAt = now + CAPTURE_START_MS;
     solenoidOffAt = now + SOLENOID_PULSE_MS;
-    Serial.printf("[CMD] STRIKE - solenoid ON, capture arms in %lu ms.\n",
-                  (unsigned long)STRIKE_ARM_DELAY_MS);
+    Serial.printf("[CMD] STRIKE - solenoid ON, capture window in %lu ms.\n",
+                  (unsigned long)CAPTURE_START_MS);
     break;
 
   case CMD_STOP:
     setSolenoid(false);
-    strikeArmAt = 0; // cancel any pending delayed arm
+    captureStartAt = 0; // cancel any pending delayed arm
     disarmCapture();
     Serial.println("[CMD] STOP - solenoid OFF, capture disarmed.");
     break;
 
   case CMD_ARM:
-    armCapture();
-    Serial.println("[CMD] ARM - listening for impact.");
+    startCapture();
+    Serial.println("[CMD] ARM - recording now (time-based window).");
     break;
 
   case CMD_CONV_STOP:
@@ -825,6 +787,94 @@ static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now)
     break;
   }
 
+  case CMD_OTA_BEGIN:
+  {
+    // Stop the capture first: Update.write() touches flash, and an ISR doing
+    // analogRead() while the flash cache is disabled is not safe.
+    disarmCapture();
+    otaExpected = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) |
+                  ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
+    otaWritten = 0;
+    otaError = 0;
+    otaFinished = false;
+    otaActive = false;
+    if (otaExpected == 0)
+    {
+      otaError = 6;
+      Serial.println("[OTA] BEGIN rejected: zero size.");
+      break;
+    }
+    if (!Update.begin(otaExpected))
+    {
+      otaError = 1;
+      Serial.printf("[OTA] BEGIN failed: %s\n", Update.errorString());
+      break;
+    }
+    otaActive = true;
+    Serial.printf("[OTA] BEGIN %lu bytes.\n", (unsigned long)otaExpected);
+    break;
+  }
+
+  case CMD_OTA_DATA:
+  {
+    if (!otaActive)
+    {
+      // Do NOT overwrite an earlier BEGIN failure: that is the informative
+      // error, and clobbering it with "no update active" is what made a
+      // failed Update.begin() look like a protocol fault.
+      if (otaError == 0)
+      {
+        otaError = 2;
+      }
+      break;
+    }
+    const size_t len = (arg > 28) ? 28 : (size_t)arg;
+    if (len == 0)
+    {
+      otaError = 7;
+      break;
+    }
+    if (Update.write(payload, len) != len)
+    {
+      otaActive = false;
+      otaError = 3;
+      Serial.printf("[OTA] write failed at %lu: %s\n",
+                    (unsigned long)otaWritten, Update.errorString());
+      break;
+    }
+    otaWritten += len;
+    break;
+  }
+
+  case CMD_OTA_END:
+  {
+    if (!otaActive)
+    {
+      otaError = 4;
+      break;
+    }
+    otaActive = false;
+    // Every chunk must have landed. A short image is the signature of dropped
+    // frames, and Update.end() would happily commit a truncated firmware.
+    if (otaWritten != otaExpected)
+    {
+      otaError = 8;
+      Serial.printf("[OTA] END rejected: got %lu of %lu bytes.\n",
+                    (unsigned long)otaWritten, (unsigned long)otaExpected);
+      break;
+    }
+    if (!Update.end(true))
+    {
+      otaError = 5;
+      Serial.printf("[OTA] END failed: %s\n", Update.errorString());
+      break;
+    }
+    otaFinished = true;
+    otaRebootAt = now + 1500; // let the host read the status a few times
+    Serial.printf("[OTA] image complete (%lu bytes), rebooting shortly.\n",
+                  (unsigned long)otaWritten);
+    break;
+  }
   case CMD_CLEAR:
     clearCapture();
     Serial.println("[CMD] CLEAR - captured buffer discarded.");
@@ -909,7 +959,11 @@ static void spiTaskFn(void *arg)
         lastCmd = cmd;
         lastArg = arg;
 
-        const CommandRequest req{cmd, arg, millis()};
+        CommandRequest req{};
+        req.cmd = cmd;
+        req.arg = arg;
+        req.rxMs = millis();
+        memcpy(req.data, spi_rx_buf + 2, sizeof(req.data));
 
         // ANY frame proves the link is alive - including CMD_NOP polling.
         // This must happen here, not in the command drain loop, because NOP
@@ -974,6 +1028,18 @@ void setup()
   Serial.begin(115200);
   analogReadResolution(12);
 
+  // Confirm the OTA slot exists. If this prints "NONE" or 0 bytes, the running
+  // partition table is still the single-app default and every OTA attempt will
+  // fail with Update.begin() returning false - which is the one thing that
+  // cannot be fixed over the air.
+  {
+    const esp_partition_t *otaSlot = esp_ota_get_next_update_partition(nullptr);
+    Serial.printf("[OTA] update slot: %s, %u bytes at 0x%06X\n",
+                  otaSlot ? otaSlot->label : "NONE",
+                  otaSlot ? (unsigned)otaSlot->size : 0u,
+                  otaSlot ? (unsigned)otaSlot->address : 0u);
+  }
+
   pinMode(SOLENOID_PIN, OUTPUT);
   setSolenoid(false);
 
@@ -1032,12 +1098,24 @@ void loop()
   {
     // The link watchdog is fed by the SPI task on every frame, so nothing to
     // do here but execute.
-    executeCommand(req.cmd, req.arg, req.rxMs);
+    executeCommand(req.cmd, req.arg, req.rxMs, req.data);
   }
 
   // --- 2. Service timed outputs and the link fail-safe. ---
   serviceTimedOutputs(now);
   enforceLinkFailSafe(now);
+
+  // --- 2b. OTA reboot. ---
+  // Update.end(true) has already switched the boot partition, so a reset here
+  // boots the NEW image. The delay exists only so the host can read the final
+  // status a few times before the link drops.
+  if (otaFinished && (int32_t)(now - otaRebootAt) >= 0)
+  {
+    Serial.println("[OTA] rebooting now.");
+    Serial.flush();
+    delay(50);
+    ESP.restart();
+  }
 
   // --- 3. Piezo calibration report (diagnostic) ---------------------------
   // Prints when a capture completes, and also periodically while a capture is
