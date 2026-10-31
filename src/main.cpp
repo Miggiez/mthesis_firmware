@@ -36,8 +36,22 @@
 //    0x03                 (retired - was CMD_CONV_ON)
 //    0x04                 (retired - was CMD_CONV_OFF)
 //    0x05 CMD_ARM         arm capture without striking (listen for impact)
-//    0x06 CMD_READ_DATA   open a read window at ARG and return the first
-//                         28 bytes in DATA; subsequent reads auto-advance
+//    0x06 CMD_READ_DATA   STATELESS chunk read. ARG is the CHUNK INDEX
+//                         (0..73 for a 2048-byte buffer at 28 bytes/chunk) and
+//                         the response carries bytes [ARG*28 .. ARG*28+27].
+//                         The ESP32 keeps NO read cursor: the same ARG always
+//                         returns the same bytes, and the host can request
+//                         chunks in any order or repeat one freely.
+//
+//                         Previously ARG==0 opened a window and later reads
+//                         auto-advanced a slave-side cursor. That cursor was
+//                         advanced by buildResponse(), which spiTaskFn() calls
+//                         whenever it pre-loads a reply - many times between
+//                         actual master frames - so it ran ahead of what the
+//                         host received. Measured deltas were 28, 56, 56, 28...
+//                         and the window reopened mid-read, so a 2048-byte
+//                         transfer stalled at 560-868 bytes with roughly a
+//                         quarter of the samples skipped.
 //    0x07                 (retired - was CMD_CONV_PULSE)
 //    0x08 CMD_CLEAR       clear a captured buffer without sending it
 //    0x09 CMD_CONV_STOP   conveyor belt STOP  (PWM duty   0 %)
@@ -133,26 +147,36 @@ static constexpr uint32_t CONV_DUTY_MED = 179;  //  70 % - medium
 static constexpr uint32_t CONV_DUTY_HIGH = 255; // 100 % - full speed
 
 // --- Timing ---
-static constexpr uint32_t SOLENOID_PULSE_MS = 1000; // strike duration
+// Total time the solenoid stays energised. The reference implementation
+// (vibration_sensor) holds it for 2000 ms: 1000 ms before arming, 1000 ms
+// after. See STRIKE_ARM_DELAY_MS.
+static constexpr uint32_t SOLENOID_PULSE_MS = 2000; // strike duration
 
 // Delay between energising the solenoid and arming the capture engine.
 //
-// WHY: CMD_STRIKE used to call armCapture() in the same instant it drove the
-// solenoid. The capture window then opened during the solenoid's own actuation
-// - the striker travelling towards the board and the valve retracting - so the
-// trigger fired on that mechanical noise, and the "impact" that got recorded
-// was the striker getting ready to strike, not the strike itself. The
-// post-trigger half of the buffer was therefore spent before the board was
-// ever hit.
+// COPIED FROM THE WORKING REFERENCE. vibration_sensor/src/main.cpp does this on
+// a strike:
 //
-// Arming after the mechanism has settled means the first thing the piezo sees
-// is the real impact on the copper-clad board.
+//     digitalWrite(SOLENOID_PIN, HIGH);   // t = 0     solenoid energised
+//     delay(1000);                        // t = 1000  <-- arm here
+//     isArmed = true; isTriggered = false; dataReady = false; ...
+//     delay(1000);                        // t = 2000  still armed, still on
+//     digitalWrite(SOLENOID_PIN, LOW);    // t = 2000  release
 //
-// TUNE THIS: too short and the retraction still triggers; too long and the
-// strike is missed entirely. Each count is 1 ms. The [PIEZO] diagnostic prints
-// the peak seen in each armed window, so watch it while adjusting - a window
-// that closes with "triggered=0" means the delay overshot the impact.
-static constexpr uint32_t STRIKE_ARM_DELAY_MS = 300;
+// The sensor is NOT armed at first contact. It is armed once the mechanism has
+// been energised for a full second, and stays armed for a second after that
+// while the solenoid is still held on. That means the vibration of interest
+// happens during the HOLD, not at the moment the valve opens.
+//
+// An earlier attempt used 300 ms here, which armed the capture while the
+// striker was still travelling - so the trigger fired on the approach and the
+// recorded "strike" preceded the real impact. This value now matches the
+// reference, which is known to produce usable captures.
+//
+// Keep SOLENOID_PULSE_MS at least STRIKE_ARM_DELAY_MS + the capture time
+// (512 post-trigger samples at 5 kHz = ~102 ms), or the solenoid releases
+// before the buffer has filled.
+static constexpr uint32_t STRIKE_ARM_DELAY_MS = 1000;
 
 // Watchdog: how long without a decoded SPI frame before outputs are forced OFF.
 //
@@ -388,6 +412,52 @@ void IRAM_ATTR onTimer()
   portEXIT_CRITICAL_ISR(&stateMux);
 }
 
+// Read one byte of the capture in CHRONOLOGICAL order.
+//
+// The capture engine fills circularBuffer[] as a ring and leaves `head` at the
+// next write position, so the buffer's physical order is rotated by an amount
+// that varies per capture. Serving it linearly from index 0 therefore hands the
+// host a waveform that is split at an arbitrary point and rotated - which is
+// useless as training data, because identical physical events would arrive with
+// different alignment and the model would learn the rotation rather than the
+// signal.
+//
+// The reference implementation (vibration_sensor/src/main.cpp) does exactly this
+// unwrapping:
+//
+//     int tail = head;
+//     for (int i = 0; i < BUFFER_SIZE; i++)
+//       dataArray.add(circularBuffer[(tail + i) % BUFFER_SIZE]);
+//
+// Here the same rotation is applied per byte, so a chunk request can be served
+// without copying the whole 2 KB buffer: logical byte `i` maps to physical byte
+// `(head_bytes + i) % TOTAL` where head_bytes = head * sizeof(uint16_t).
+//
+// NOTE ON HEAD: at the moment a capture completes, `head` has already advanced
+// POST_TRIGGER_SAMPLES past the trigger, and the ring holds the 1024 samples
+// ending there. `head` is not moved again while dataReady is set (the ISR only
+// writes while isArmed), so the rotation is stable for the whole read.
+static size_t captureTotalBytes()
+{
+  return VIBRATION_SAMPLES * sizeof(uint16_t);
+}
+
+static uint8_t captureByteAt(size_t logical)
+{
+  const size_t total = captureTotalBytes();
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(circularBuffer);
+
+  size_t headNow;
+  portENTER_CRITICAL(&stateMux);
+  headNow = (size_t)head;
+  portEXIT_CRITICAL(&stateMux);
+
+  // Oldest sample first: logical 0 is the sample at `head` (the write cursor is
+  // one past the newest, and the ring is exactly full).
+  const size_t startByte = (headNow * sizeof(uint16_t)) % total;
+  return bytes[(startByte + logical) % total];
+}
+
 // Arm the capture engine, disarming any previous run.
 static void armCapture()
 {
@@ -404,12 +474,35 @@ static void armCapture()
   portEXIT_CRITICAL(&stateMux);
 }
 
-// Disarm capture. Does not discard an already-captured buffer.
+// Disarm capture AND discard any completed buffer.
+//
+// This used to leave dataReady alone ("does not discard an already-captured
+// buffer"), which was safe when arming happened in the same instant as the
+// strike. It is NOT safe now that arming is delayed by STRIKE_ARM_DELAY_MS:
+//
+//   strike 1 fires -> capture completes -> dataReady = true, never cleared
+//   strike 2 fires -> disarmCapture() leaves dataReady TRUE
+//   ... 1000 ms pass before the delayed armCapture() clears it ...
+//   host sends RECORD in that gap -> buildResponse() sees dataReady still set
+//   and serves the PREVIOUS strike's buffer.
+//
+// That is exactly the "it sends previous data instead of the latest" symptom.
+// Clearing dataReady here means a strike invalidates the old capture at once,
+// so a RECORD arriving before the new capture lands reports "no data" rather
+// than quietly returning the wrong waveform.
 static void disarmCapture()
 {
   portENTER_CRITICAL(&stateMux);
   isArmed = false;
+  dataReady = false;
+  isTriggered = false;
+  postTriggerCount = 0;
   portEXIT_CRITICAL(&stateMux);
+
+  // Drop any half-read window too, so a subsequent CMD_READ_DATA cannot stream
+  // bytes from the capture we just invalidated.
+  readWindowOpen = false;
+  readWindowOffset = 0;
 }
 
 // Discard a captured buffer and close any open read window.
@@ -593,8 +686,28 @@ static size_t readWindowRemaining()
   return total - readWindowOffset;
 }
 
-// Fill the response frame. Runs from the main loop, before the reply is queued,
-// so it sees a coherent snapshot of the capture buffer.
+// Fill the response frame from the CURRENT read-window offset.
+//
+// IMPORTANT: this function no longer advances readWindowOffset.
+//
+// It used to, and that silently corrupted every capture. It is called from
+// spiTaskFn() each time a reply is pre-loaded, but a pre-loaded reply is not
+// guaranteed to reach the master:
+//
+//   * queue() can fail (only one transaction may be armed at a time), in which
+//     case the staged reply is dropped - yet the cursor had already moved, so
+//     those bytes were skipped permanently.
+//   * the master may clock the armed frame with CMD_NOP (the 10 Hz heartbeat),
+//     so a 28-byte data payload is handed out for a frame that asked for
+//     nothing, and the cursor moves anyway.
+//
+// The result was an irregular cursor advance: tracing one pass showed deltas of
+// 28, 28, 56, 28, 56, 56 ... so a 2048-byte buffer was exhausted in ~54 frames
+// and the host received only ~1500 bytes. The host reported
+// "short capture: 1428 bytes, expected 2048".
+//
+// Advancing is now the caller's job, and happens only after a successful queue
+// (see spiTaskFn), so a staged-but-discarded reply costs nothing.
 static void buildResponse(uint8_t cmd, uint8_t arg)
 {
   memset(spi_tx_buf, 0, SPI_FRAME_SIZE);
@@ -608,42 +721,55 @@ static void buildResponse(uint8_t cmd, uint8_t arg)
 
   if (cmd == CMD_READ_DATA && ready)
   {
-    // ARG != 0 restarts the window at that byte offset. ARG == 0 either opens
-    // a fresh window (first read) or continues the existing one, which is what
-    // lets the host stream the whole buffer with repeated arg-less reads.
-    if (!readWindowOpen || arg != 0)
-    {
-      readWindowOpen = true;
-      readWindowOffset = arg;
-    }
-
+    // STATELESS: ARG is a chunk index, and the reply is a pure function of it.
+    // Nothing here mutates any state, so it no longer matters how many times
+    // spiTaskFn() calls this between real master frames - the same ARG always
+    // produces the same bytes, and no cursor can drift or replay.
     const size_t total = VIBRATION_SAMPLES * sizeof(uint16_t);
-    if (readWindowOffset > total)
-    {
-      readWindowOffset = total;
-    }
+    const size_t chunkCount = (total + SPI_DATA_IN_FRAME - 1) / SPI_DATA_IN_FRAME;
 
-    const size_t remaining = total - readWindowOffset;
-    if (remaining > 0)
+    size_t idx = arg;
+    if (idx >= chunkCount)
     {
-      const uint8_t *bytes = reinterpret_cast<const uint8_t *>(circularBuffer);
-      const size_t chunk = (remaining < SPI_DATA_IN_FRAME) ? remaining : SPI_DATA_IN_FRAME;
-      memcpy(&spi_tx_buf[4], &bytes[readWindowOffset], chunk);
-      readWindowOffset += chunk;
+      // Out-of-range request: report an empty chunk rather than wrapping.
+      // CMD_READ_DATA_CODE
+      spi_tx_buf[2] = 0;
+      spi_tx_buf[3] = 0;
     }
-
-    // Close the window once fully drained, allowing the host to re-arm.
-    if (readWindowRemaining() == 0)
+    else
     {
-      readWindowOpen = false;
+      const size_t offset = idx * SPI_DATA_IN_FRAME;
+      const size_t remaining = total - offset;
+      const size_t len = (remaining < SPI_DATA_IN_FRAME) ? remaining : SPI_DATA_IN_FRAME;
+
+      // Copy through the unwrapping accessor so the host receives samples in
+      // chronological order with the oldest first (see captureByteAt).
+      for (size_t i = 0; i < len; i++)
+      {
+        spi_tx_buf[4 + i] = captureByteAt(offset + i);
+      }
+
+      // Report the bytes still ahead of this chunk, matching the old LEN
+      // meaning closely enough for diagnostics (0 once the last chunk is
+      // served). The host no longer needs it to drive the read.
+      const size_t afterThis = total - (offset + len);
+      spi_tx_buf[2] = (uint8_t)(afterThis & 0xFF);
+      spi_tx_buf[3] = (uint8_t)((afterThis >> 8) & 0xFF);
     }
   }
 
-  const size_t remaining = readWindowRemaining();
   spi_tx_buf[0] = buildStatusByte();
   spi_tx_buf[1] = cmd; // TAG: echo the command byte
-  spi_tx_buf[2] = (uint8_t)(remaining & 0xFF);
-  spi_tx_buf[3] = (uint8_t)((remaining >> 8) & 0xFF);
+
+  // LEN is only overwritten for non-data replies. For CMD_READ_DATA the branch
+  // above already set it, and recomputing from the (now unused) window state
+  // would zero it out and break the host's progress reporting.
+  if (!(cmd == CMD_READ_DATA && ready))
+  {
+    const size_t remaining = readWindowRemaining();
+    spi_tx_buf[2] = (uint8_t)(remaining & 0xFF);
+    spi_tx_buf[3] = (uint8_t)((remaining >> 8) & 0xFF);
+  }
 }
 
 static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now)
@@ -659,7 +785,9 @@ static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now)
     // settled rather than during its own actuation - see the constant for why.
     setSolenoid(true);
     strikeArmAt = now + STRIKE_ARM_DELAY_MS;
-    // Disarm now so nothing captured during the actuation can linger.
+    // Invalidate the previous capture immediately. disarmCapture() now clears
+    // dataReady as well as isArmed, so a RECORD arriving during the arming
+    // delay cannot be served the PREVIOUS strike's buffer.
     disarmCapture();
     solenoidOffAt = now + SOLENOID_PULSE_MS;
     Serial.printf("[CMD] STRIKE - solenoid ON, capture arms in %lu ms.\n",
@@ -819,6 +947,11 @@ static void spiTaskFn(void *arg)
       if (spiSlave.queue(spi_tx_buf, spi_rx_buf, SPI_FRAME_SIZE))
       {
         spiSlave.trigger();
+
+        // NOTE: nothing to advance here any more. CMD_READ_DATA is stateless -
+        // the reply is a pure function of the ARG in the request - so there is
+        // no read cursor to keep in step. The old cursor advance lived in this
+        // spot and was the cause of the drifted/replayed reads.
       }
     }
 
@@ -860,7 +993,19 @@ void setup()
 
   setupSpi();
 
-  timer = timerBegin(0, 80, true);
+  // Capture timer on group 1, NOT group 0.
+  //
+  // The conveyor uses LEDC channel 0 (see CONV_PWM_CHANNEL), and on the classic
+  // ESP32 LEDC timer 0 shadows hardware timer group 0. The capture engine used
+  // to call timerBegin(0, ...) - the SAME group - so enabling PWM disturbed the
+  // sample timer. The symptom was an ISR running far above SAMPLE_RATE: a
+  // capture reported 4098 samples in the 17 ms between arming and the window
+  // closing, which at 5 kHz is impossible (512 post-trigger samples alone must
+  // take 102 ms). That made the whole 1024-sample window span a few
+  // milliseconds instead of ~205 ms.
+  //
+  // The TIMER CONFLICT WARNING near CONV_PWM_CHANNEL predicted exactly this.
+  timer = timerBegin(1, 80, true);
   timerAttachInterrupt(timer, &onTimer, true);
   timerAlarmWrite(timer, 1000000 / SAMPLE_RATE, true); // 200 ticks = 5 kHz
   timerAlarmEnable(timer);
