@@ -219,6 +219,11 @@ enum : uint8_t
   CMD_CONV_SLOW = 0x0A, //  40 %
   CMD_CONV_MED = 0x0B,  //  70 %
   CMD_CONV_HIGH = 0x0C, // 100 %
+  // Explicit PWM duty, ARG = 0..255. Added for a closed loop that ramps the
+  // belt instead of choosing one of the four levels above: CMD_CONV_SLOW is a
+  // preset, this is the actuator. Duty 0 releases the line exactly as
+  // CMD_CONV_STOP does.
+  CMD_CONV_DUTY = 0x0D,
   // ---- OTA over SPI -------------------------------------------------------
   // The image is streamed in 28-byte frames (the same payload size the capture
   // read uses). There is no separate "commit" step: CMD_OTA_END calls
@@ -279,6 +284,13 @@ volatile uint16_t piezoPeak = 0;
 volatile uint16_t piezoMin = 0xFFFF;
 volatile uint16_t piezoLast = 0;
 volatile uint32_t piezoSamples = 0;
+// How many samples sat on an ADC rail during the window. A signal that swings
+// past 0 V or past the attenuation's full scale is clipped, and a clipped
+// record cannot give a modal frequency or a damping ratio. These two counters
+// are the fastest way to see that: any non-zero count means the analogue front
+// end needs more attenuation or a mid-rail bias.
+volatile uint32_t piezoFloor = 0; // samples reading exactly 0 (negative half lost)
+volatile uint32_t piezoRail = 0;  // samples reading 4095 (positive peak lost)
 
 // --- OTA state ---
 // OWNERSHIP: main loop for the writes, SPI task for CMD_OTA_STATUS replies.
@@ -398,6 +410,14 @@ void IRAM_ATTR onTimer()
     }
     piezoLast = val;
     piezoSamples++;
+    if (val == 0)
+    {
+      piezoFloor++;
+    }
+    else if (val >= 4095)
+    {
+      piezoRail++;
+    }
 
     // TRIGGERED is now REPORTING ONLY: the first sample over the threshold in
     // this window. It no longer decides whether a capture exists.
@@ -483,6 +503,8 @@ static void startCapture()
   piezoMin = 0xFFFF;
   piezoLast = 0;
   piezoSamples = 0;
+  piezoFloor = 0;
+  piezoRail = 0;
   portEXIT_CRITICAL(&stateMux);
 }
 
@@ -787,6 +809,17 @@ static void executeCommand(uint8_t cmd, uint8_t arg, uint32_t now, uint8_t *payl
     break;
   }
 
+  case CMD_CONV_DUTY:
+  {
+    // ARG is the duty in 0..255. Values in the top of the range are the same
+    // full-speed the preset levels reach; the point of this command is the
+    // values between the presets.
+    const uint32_t duty = arg;
+    setConvDuty(duty);
+    Serial.printf("[CMD] CONV duty %lu/255\n", (unsigned long)duty);
+    break;
+  }
+
   case CMD_OTA_BEGIN:
   {
     // Stop the capture first: Update.write() touches flash, and an ISR doing
@@ -1028,6 +1061,14 @@ void setup()
   Serial.begin(115200);
   analogReadResolution(12);
 
+  // Full-scale input of ~3.1 V. Arduino-ESP32 already defaults to 11 dB, so this
+  // changes nothing today - it is here so the range is stated in the source
+  // rather than inherited from a library default that can change across core
+  // versions. The piezo front end must keep its swing inside this range: the
+  // [PIEZO] line reports clipped(0) and clipped(4095) so a saturated capture is
+  // visible without leaving the board.
+  analogSetPinAttenuation(PIEZO_PIN, ADC_11db);
+
   // Confirm the OTA slot exists. If this prints "NONE" or 0 bytes, the running
   // partition table is still the single-app default and every OTA attempt will
   // fail with Update.begin() returning false - which is the one thing that
@@ -1135,16 +1176,18 @@ void loop()
 
   // min==0xFFFF means no sample has been taken yet.
   const uint16_t minValid = (minNow == 0xFFFF) ? 0 : minNow;
+  const uint32_t floorNow = piezoFloor;
+  const uint32_t railNow = piezoRail;
 
   if (!armedNow)
   {
     // Window finished (triggered to completion, or disarmed/cleared).
     if (!reported && samplesNow > 0)
     {
-      Serial.printf("[PIEZO] window closed: min=%u peak=%u span=%u last=%u samples=%lu triggered=%d thresh=%d\n",
+      Serial.printf("[PIEZO] window closed: min=%u peak=%u span=%u last=%u samples=%lu triggered=%d thresh=%d clipped(0)=%lu clipped(4095)=%lu\n",
                     minValid, peakNow, (unsigned)(peakNow - minValid), lastNow,
                     (unsigned long)samplesNow, (int)triggeredNow,
-                    TRIGGER_THRESHOLD);
+                    TRIGGER_THRESHOLD, (unsigned long)floorNow, (unsigned long)railNow);
       reported = true;
     }
   }
@@ -1157,9 +1200,10 @@ void loop()
       // span is the peak-to-peak swing: near 0 means a frozen DC level (module
       // not powered / wrong pin / digital output sitting still), while a live
       // vibration signal shows a non-trivial span that keeps changing.
-      Serial.printf("[PIEZO] armed: min=%u peak=%u span=%u last=%u samples=%lu thresh=%d\n",
+      Serial.printf("[PIEZO] armed: min=%u peak=%u span=%u last=%u samples=%lu thresh=%d clipped(0)=%lu clipped(4095)=%lu\n",
                     minValid, peakNow, (unsigned)(peakNow - minValid), lastNow,
-                    (unsigned long)samplesNow, TRIGGER_THRESHOLD);
+                    (unsigned long)samplesNow, TRIGGER_THRESHOLD,
+                    (unsigned long)floorNow, (unsigned long)railNow);
     }
   }
 }
